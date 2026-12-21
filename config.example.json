@@ -1,0 +1,14 @@
+{
+  "host": "http://127.0.0.1:11434",
+  "model": "qwen3:1.7b",
+  "num_ctx": 4096,
+  "num_thread": 4,
+  "temperature": 0.2,
+  "think": false,
+  "max_steps": 20,
+  "max_history_chars": 24000,
+  "approve_shell": true,
+  "deepseek_base_url": "https://api.deepseek.com",
+  "deepseek_model": "deepseek-chat",
+  "deepseek_api_key": ""
+}
