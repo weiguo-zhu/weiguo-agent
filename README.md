@@ -12,7 +12,8 @@
 ## ✨ 特性
 
 - **双后端**：本地 Ollama（`/api/chat` NDJSON 流）或 DeepSeek API（OpenAI 兼容 SSE 流）；模型名以 `deepseek` 开头自动走云端，内部工具调用格式已统一，对话中途切换模型也能继续
-- **7 个工具**：`list_dir` / `make_dir` / `read_file` / `write_file` / `edit_file` / `run_shell` / `open_url`
+- **8 个工具**：`list_dir` / `make_dir` / `read_file` / `write_file` / `edit_file` / `run_shell` / `system_info` / `open_url`
+- **Linux 发行版自动探测**：启动时读取 `/etc/os-release` 并检测 `apt` / `dnf` / `pacman` / `zypper` / `apk` / `flatpak` / `snap` 等包管理器，自动把发行版、权限和软件安装建议注入系统提示词；也可通过 `system_info` 工具随时查询
 - **安全设计**：路径沙箱（仅限工作目录）、shell 命令逐条确认、步数上限、上下文自动裁剪
 - **Claude Code 风格界面**：暖橙色 `weiguo` 字标横幅、旋转星芒思考动画（`✻ 思考中… (3s · Ctrl+C 中断)`）、流式输出、灰色思考过程
 - **交互命令**：`/help` `/reset` `/think` `/model` `/key` `/exit`
@@ -83,6 +84,7 @@ sudo ln -s "$PWD/weiguo.py" /usr/local/bin/weiguo
 | `write_file(path, content)` | 创建或覆盖文本文件 |
 | `edit_file(path, old_text, new_text)` | 精确替换一处文本（`old_text` 须与文件内容完全一致且唯一） |
 | `run_shell(command, timeout=60)` | 在工作目录执行 shell 命令（默认逐条确认） |
+| `system_info()` | 探测当前 Linux 发行版、内核架构、可用包管理器（apt/dnf/pacman/zypper/apk/flatpak/snap 等）、当前权限及推荐的软件安装方式 |
 | `open_url(url="")` | 在桌面浏览器中打开网址（`url` 留空则打开新标签页）；以 root 运行时会自动切换到图形桌面用户启动 Firefox/Chrome 等浏览器 |
 
 系统提示词会自动附上工作目录下真实存在的文件夹清单，减少小模型写错目录名；路径解析支持 `Desktop` → `桌面` 的别名。
@@ -134,7 +136,7 @@ sudo ln -s "$PWD/weiguo.py" /usr/local/bin/weiguo
 ```
 weiguo-agent/
 ├── weiguo.py          # 主程序：agent 循环、双后端客户端、流式输出、思考动画、上下文裁剪
-├── tools.py           # 7 个工具 + 路径沙箱
+├── tools.py           # 8 个工具 + Linux 发行版探测 + 路径沙箱
 ├── config.example.json
 ├── config.json        # 本地配置（.gitignore 排除）
 ├── .env.example

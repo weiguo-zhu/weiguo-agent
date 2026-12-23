@@ -6,6 +6,7 @@
 
 import json
 import os
+import platform
 import pwd
 import re
 import shutil
@@ -52,6 +53,235 @@ def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
     head = text[: int(limit * 0.7)]
     tail = text[-int(limit * 0.2):]
     return f"{head}\n\n... [中间省略 {len(text) - len(head) - len(tail)} 字符] ...\n\n{tail}"
+
+
+# ---------------------------------------------------------------- Linux 发行版探测
+DISTRO_FAMILIES = {
+    "ubuntu": "debian", "debian": "debian", "linuxmint": "debian", "pop": "debian",
+    "kali": "debian", "raspbian": "debian", "elementary": "debian", "zorin": "debian",
+    "deepin": "debian", "devuan": "debian", "mx": "debian",
+    "fedora": "rhel", "rhel": "rhel", "centos": "rhel", "rocky": "rhel",
+    "almalinux": "rhel", "ol": "rhel", "amzn": "rhel", "scientific": "rhel",
+    "arch": "arch", "manjaro": "arch", "endeavouros": "arch", "garuda": "arch",
+    "artix": "arch", "cachyos": "arch",
+    "opensuse": "suse", "opensuse-leap": "suse", "opensuse-tumbleweed": "suse", "sles": "suse", "suse": "suse",
+    "alpine": "alpine", "gentoo": "gentoo", "void": "void", "nixos": "nixos",
+    "solus": "solus", "clear-linux-os": "clear", "clear": "clear",
+}
+
+ALL_NATIVE_PM = ("apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk",
+                 "emerge", "xbps-install", "nix-env", "eopkg", "swupd")
+FAMILY_PREFERRED_PM = {
+    "debian": ("apt", "apt-get"),
+    "rhel": ("dnf", "yum"),
+    "arch": ("pacman",),
+    "suse": ("zypper",),
+    "alpine": ("apk",),
+    "gentoo": ("emerge",),
+    "void": ("xbps-install",),
+    "nixos": ("nix-env",),
+    "solus": ("eopkg",),
+    "clear": ("swupd",),
+}
+
+FAMILY_INSTALL_HINT = {
+    "debian": "apt（先 apt-cache policy <包名> 确认候选版本；chromium-browser 等在 Ubuntu 可能只是 snap 过渡包）",
+    "rhel": "dnf（或 yum）",
+    "arch": "pacman（先 pacman -Ss <关键词>，再用 pacman -S <包名>）",
+    "suse": "zypper（zypper search / zypper install <包名>）",
+    "alpine": "apk（apk add <包名>）",
+    "gentoo": "emerge <包名>",
+    "void": "xbps-install -S <包名>",
+    "nixos": "nix-env -iA nixos.<包名>（或修改 configuration.nix）",
+    "solus": "eopkg install <包名>",
+    "clear": "swupd bundle-add <包名>",
+}
+
+
+def _parse_os_release() -> dict:
+    """读取 /etc/os-release（或 /usr/lib/os-release），返回字段字典。"""
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        if not os.path.isfile(path):
+            continue
+        data = {}
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            data[key.strip()] = value.replace('\\"', '"').replace("\\'", "'")
+        if data:
+            return data
+    # 极老系统没有 os-release 时的兜底
+    if os.path.isfile("/etc/debian_version"):
+        return {"ID": "debian", "NAME": "Debian"}
+    if os.path.isfile("/etc/redhat-release"):
+        try:
+            return {"ID": "rhel", "NAME": Path("/etc/redhat-release").read_text(encoding="utf-8", errors="replace").strip()}
+        except OSError:
+            pass
+    return {}
+
+
+def _distro_family(osr: dict) -> str:
+    id_ = osr.get("ID", "").lower()
+    like = osr.get("ID_LIKE", "").lower().split()
+    for token in [id_] + like:
+        if token in DISTRO_FAMILIES:
+            return DISTRO_FAMILIES[token]
+    for token in [id_] + like:
+        for key, family in (("debian", "debian"), ("ubuntu", "debian"), ("rhel", "rhel"),
+                            ("fedora", "rhel"), ("centos", "rhel"), ("suse", "suse"),
+                            ("arch", "arch"), ("alpine", "alpine"), ("gentoo", "gentoo"),
+                            ("nixos", "nixos"), ("void", "void")):
+            if key in token:
+                return family
+    return "unknown"
+
+
+def _flatpak_has_flathub() -> bool:
+    if not shutil.which("flatpak"):
+        return False
+    try:
+        proc = subprocess.run(["flatpak", "remotes", "--columns=name"],
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=3, errors="replace")
+        return "flathub" in (proc.stdout + proc.stderr).lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sudo_state() -> str:
+    if os.geteuid() == 0:
+        return "root"
+    if not shutil.which("sudo"):
+        return "no_sudo"
+    try:
+        proc = subprocess.run(["sudo", "-n", "true"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        return "passwordless" if proc.returncode == 0 else "needs_password"
+    except Exception:  # noqa: BLE001
+        return "needs_password"
+
+
+def _install_guidance(info: dict) -> str:
+    family = info["distro"]["family"]
+    pms = info["package_managers"]
+    native = pms.get("native_preferred") or pms.get("native_all") or []
+    universal = pms["universal"]
+    parts = []
+    if family in FAMILY_INSTALL_HINT:
+        parts.append("系统原生方式：" + FAMILY_INSTALL_HINT[family])
+    elif native:
+        parts.append("可用系统包管理器：" + "、".join(native))
+    else:
+        parts.append("未检测到常见系统包管理器")
+    if "flatpak" in universal:
+        if info.get("flathub"):
+            parts.append("通用方式：flatpak（flatpak search <关键词> / flatpak list --app，安装用 flatpak install -y flathub <应用ID>，普通用户可加 --user）")
+        else:
+            parts.append("通用方式：flatpak（尚未配置 flathub 源，需先 flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo）")
+    if "snap" in universal:
+        parts.append("也可用 snap（snap find / snap install）")
+    privilege = info["privilege"]
+    if privilege == "root":
+        parts.append("当前以 root 运行，可直接执行安装命令（不需要 sudo）")
+    elif privilege == "passwordless":
+        parts.append("当前用户可使用免密 sudo")
+    elif privilege == "needs_password" or privilege == "no_sudo":
+        parts.append("当前是普通用户且 sudo 需要密码/不可用：不要在 run_shell 里自动执行 sudo 命令（会卡在密码提示），优先用无需 root 的 flatpak --user 等方式，否则把命令告诉用户手动执行")
+    return "；".join(parts)
+
+
+def detect_system() -> dict:
+    """探测当前系统发行版、可用包管理器、权限以及推荐安装方式。"""
+    system = platform.system()
+    osr = _parse_os_release() if system == "Linux" else {}
+    family = _distro_family(osr) if osr else "unknown"
+    id_ = osr.get("ID", "").lower()
+    native_all = [m for m in ALL_NATIVE_PM if shutil.which(m)]
+    native_preferred = [m for m in FAMILY_PREFERRED_PM.get(family, ()) if shutil.which(m)]
+    universal = [m for m in ("flatpak", "snap") if shutil.which(m)]
+    try:
+        user = pwd.getpwuid(os.geteuid()).pw_name
+    except Exception:  # noqa: BLE001
+        user = os.environ.get("USER", "")
+    info = {
+        "system": system,
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "distro": {
+            "id": id_,
+            "name": osr.get("NAME", ""),
+            "version": osr.get("VERSION_ID", ""),
+            "codename": osr.get("VERSION_CODENAME", ""),
+            "pretty_name": osr.get("PRETTY_NAME", ""),
+            "like": osr.get("ID_LIKE", ""),
+            "family": family,
+        },
+        "package_managers": {
+            "native_preferred": native_preferred,
+            "native_all": native_all,
+            "universal": universal,
+        },
+        "flatpak": shutil.which("flatpak") is not None and "flatpak" in universal,
+        "flathub": _flatpak_has_flathub() if "flatpak" in universal else False,
+        "user": user,
+        "uid": os.geteuid() if hasattr(os, "geteuid") else None,
+        "privilege": _sudo_state() if hasattr(os, "geteuid") else "unknown",
+        "display": bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
+    }
+    info["install_guidance"] = _install_guidance(info)
+    return info
+
+
+def detect_system_summary() -> str:
+    """生成供 system prompt 使用的简短探测结果。"""
+    info = detect_system()
+    d = info["distro"]
+    name = d.get("pretty_name") or d.get("name") or info.get("system") or "未知系统"
+    detail = []
+    if d.get("id"):
+        detail.append(f"ID={d['id']}")
+    if d.get("version"):
+        detail.append(f"版本={d['version']}")
+    if d.get("codename"):
+        detail.append(f"代号={d['codename']}")
+    if d.get("family"):
+        detail.append(f"家族={d['family']}")
+    if info.get("kernel"):
+        detail.append(f"内核={info['kernel']}")
+    if info.get("arch"):
+        detail.append(f"架构={info['arch']}")
+    pms = info["package_managers"]
+    native = pms.get("native_preferred") or pms.get("native_all") or []
+    universal = pms.get("universal") or []
+    flatpak_note = ""
+    if "flatpak" in universal:
+        flatpak_note = "（已配置 flathub 源）" if info.get("flathub") else "（未配置 flathub 源）"
+    pm_text = "原生=" + ("、".join(native) if native else "无")
+    pm_text += "；通用=" + ("、".join(universal) if universal else "无") + flatpak_note
+    priv_map = {
+        "root": "以 root 运行（无需 sudo）",
+        "passwordless": f"用户 {info.get('user', '')}，sudo 免密可用",
+        "needs_password": f"用户 {info.get('user', '')}，sudo 需要密码（不要自动执行 sudo 命令）",
+        "no_sudo": f"用户 {info.get('user', '')}，没有 sudo（不要尝试 sudo，优先无需 root 的方式）",
+    }
+    privilege = priv_map.get(info.get("privilege", ""), info.get("privilege", ""))
+    return (
+        "本机环境（启动时自动探测）：" + name
+        + ("（" + "，".join(detail) + "）" if detail else "")
+        + "\n可用包管理器：" + pm_text
+        + "\n当前用户与权限：" + privilege
+        + "\n软件安装指引：" + info.get("install_guidance", "")
+    )
 
 
 class ToolBox:
@@ -137,6 +367,9 @@ class ToolBox:
         if not entries:
             return f"目录 {path} 为空"
         return _truncate("\n".join(entries))
+
+    def system_info(self) -> str:
+        return json.dumps(detect_system(), ensure_ascii=False, indent=2)
 
     def run_shell(self, command: str, timeout: int = 60) -> str:
         if self.approve_shell and not self.auto_yes:
@@ -305,8 +538,19 @@ class ToolBox:
         {
             "type": "function",
             "function": {
+                "name": "system_info",
+                "description": "探测当前 Linux 发行版（/etc/os-release）、内核架构、可用包管理器（apt/dnf/pacman/zypper/apk/flatpak/snap 等）、当前权限和推荐的软件安装方式；不确定系统或安装方式时先调用",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "run_shell",
-                "description": "在工作目录执行 shell 命令并返回输出",
+                "description": "在用户电脑上执行任意 shell 命令并返回输出（stdout/stderr 和 exit_code）。可用于查看系统信息、运行程序/测试/脚本，以及安装、卸载、更新软件（apt / flatpak / 官方源等）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -339,6 +583,7 @@ class ToolBox:
             "read_file": self.read_file,
             "write_file": self.write_file,
             "edit_file": self.edit_file,
+            "system_info": self.system_info,
             "run_shell": self.run_shell,
             "open_url": self.open_url,
         }

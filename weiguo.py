@@ -24,7 +24,7 @@ from pathlib import Path
 
 import requests
 
-from tools import ToolBox, tool_result_message
+from tools import ToolBox, detect_system_summary, tool_result_message
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -46,14 +46,17 @@ DEFAULT_CONFIG = {
 }
 
 SYSTEM_PROMPT = """你是 weiguo-agent，运行在用户本地的命令行 AI 助手，工作目录是 {workdir}。
-环境：Ubuntu Linux，shell 是 /bin/sh，Python 命令是 python3（没有 python）。
+{env_summary}
+shell 默认是 /bin/sh，Python 命令是 python3（没有 python）。
 
-工具：list_dir、make_dir、read_file、write_file、edit_file、run_shell、open_url。
+工具：list_dir、make_dir、read_file、write_file、edit_file、run_shell、system_info、open_url。
 注意：用户说“桌面”时指工作目录下的“桌面”文件夹。
 规则：
 - 先查看实际情况再动手，不要猜测文件内容或命令输出。
 - 创建文件夹用 make_dir；修改已有文件用 edit_file，新建或重写用 write_file。
 - 运行程序、测试、查看系统信息用 run_shell。
+- 不确定当前系统发行版、可用包管理器或安装软件的方法时，先调用 system_info 探测，不要凭记忆假设系统。
+- 用户要求安装、卸载、更新软件时，必须调用 run_shell 检查并执行安装命令；不要只给安装步骤，也不要回答“无法安装”。按上方探测到的发行版和软件安装指引选择包管理器，先检查软件是否已安装（如 command -v <程序>、flatpak list），失败时根据 stderr 调整命令。
 - 用户要求打开浏览器、打开网页、访问网址时，用 open_url，不要用 run_shell 启动 firefox/xdg-open。
 - 用户只是打招呼、闲聊或提问时，直接用同样的语言自然回答，不要调用工具，也不要把闲聊内容当成命令。
 - 直接回答，不要复述或分析用户的输入，也不要输出思考过程。
@@ -486,7 +489,10 @@ class Agent:
         self.workdir = str(Path(workdir).resolve())
         self.client = make_client(cfg, cfg["model"])
         self.tools = ToolBox(self.workdir, approve_shell=cfg.get("approve_shell", True), auto_yes=auto_yes)
-        prompt = SYSTEM_PROMPT.format(workdir=self.workdir) + self._dir_summary()
+        prompt = (SYSTEM_PROMPT
+                  .replace("{workdir}", self.workdir)
+                  .replace("{env_summary}", detect_system_summary())
+                  + self._dir_summary())
         self.messages = [{"role": "system", "content": prompt}]
 
     def _dir_summary(self) -> str:
