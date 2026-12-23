@@ -5,10 +5,45 @@
 """
 
 import json
+import os
+import pwd
+import re
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 MAX_OUTPUT = 4000  # 单次工具返回给模型的最大字符数
+
+# 支持的浏览器可执行文件（按优先级）
+BROWSERS = (
+    "firefox-esr", "firefox", "google-chrome", "google-chrome-stable",
+    "chromium", "chromium-browser", "microsoft-edge", "brave-browser",
+)
+
+
+def _desktop_user():
+    """找到当前图形桌面所属的用户 (user, home, runtime_dir)；找不到返回 None。"""
+    auth = os.environ.get("XAUTHORITY", "")
+    m = re.search(r"/run/user/(\d+)/", auth)
+    candidates = [int(m.group(1))] if m else []
+    run_root = Path("/run/user")
+    if run_root.is_dir():
+        candidates += [int(p.name) for p in sorted(run_root.iterdir()) if p.name.isdigit()]
+    seen = set()
+    for uid in candidates:
+        if uid == 0 or uid in seen:
+            continue
+        seen.add(uid)
+        runtime = run_root / str(uid)
+        if not (runtime / "bus").exists() and not list(runtime.glob("wayland-*")):
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        return pw.pw_name, pw.pw_dir, runtime
+    return None
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
@@ -126,6 +161,75 @@ class ToolBox:
             out = "(无输出)"
         return _truncate(f"exit_code={proc.returncode}\n{out}")
 
+    def _browser_launch(self):
+        """返回 (命令列表, 环境变量, 错误信息)。root 运行时自动切回图形桌面用户。"""
+        browser = next((shutil.which(b) for b in BROWSERS if shutil.which(b)), None)
+        if not browser:
+            return None, None, "未找到可用的浏览器程序（firefox / firefox-esr / chrome / chromium 等）"
+        if os.geteuid() != 0:
+            env = None  # 继承当前环境
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                return None, None, "当前会话没有 DISPLAY / WAYLAND_DISPLAY（不是图形桌面环境）"
+            return [browser], env, ""
+
+        target = _desktop_user()
+        if target is None:
+            return None, None, "当前以 root 运行，且未找到图形桌面会话（无法连接到用户的显示器）"
+        user, home, runtime = target
+        env = {
+            "HOME": home,
+            "USER": user,
+            "LOGNAME": user,
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "XDG_RUNTIME_DIR": str(runtime),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
+            "XDG_CURRENT_DESKTOP": "KDE",
+            "KDE_FULL_SESSION": "true",
+            "KDE_SESSION_VERSION": "5",
+            "DESKTOP_SESSION": "plasmawayland",
+            "DISPLAY": os.environ.get("DISPLAY") or ":0",
+        }
+        auth = os.environ.get("XAUTHORITY", "")
+        if not (auth and Path(auth).exists()):
+            found = sorted(runtime.glob("xauth_*")) + [runtime / "Xauthority"]
+            auth = next((str(p) for p in found if p.exists()), "")
+        if auth:
+            env["XAUTHORITY"] = auth
+        wayland = sorted(runtime.glob("wayland-*"))
+        if wayland:
+            env["WAYLAND_DISPLAY"] = wayland[0].name
+        runuser = shutil.which("runuser") or ("/usr/sbin/runuser" if Path("/usr/sbin/runuser").exists() else None)
+        if not runuser:
+            return None, None, "当前以 root 运行，缺少 runuser，无法切换到桌面用户启动浏览器"
+        cmd = [runuser, "-u", user, "--", "/usr/bin/env", "-i"]
+        cmd += [f"{k}={v}" for k, v in env.items()]
+        cmd.append(browser)
+        return cmd, None, ""
+
+    def open_url(self, url: str = "") -> str:
+        url = (url or "").strip() or "about:newtab"
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url) and not url.startswith("about:"):
+            url = "https://" + url
+        if not re.match(r"^(https?://|about:)", url):
+            return f"错误：只支持打开 http/https 链接：{url}"
+        cmd, env, err = self._browser_launch()
+        if err:
+            return f"无法打开浏览器：{err}"
+        try:
+            proc = subprocess.Popen(
+                cmd + [url], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError as e:
+            return f"打开浏览器失败：{e}"
+        try:
+            code = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            code = None  # 进程仍在运行 = 浏览器已启动
+        if code not in (None, 0):
+            return f"打开浏览器失败（退出码 {code}），请确认桌面环境正常、防火墙或显示权限无异常"
+        return f"已在浏览器中打开：{url}"
+
     # ---------- 给模型的 Schema ----------
     SCHEMAS = [
         {
@@ -213,6 +317,19 @@ class ToolBox:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "open_url",
+                "description": "在桌面浏览器中打开网址（用户说“打开浏览器”“打开网页”“访问某链接”时用这个，不要用 run_shell 启动浏览器）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "要打开的网址，如 https://example.com；留空则打开新标签页"},
+                    },
+                },
+            },
+        },
     ]
 
     def dispatch(self, name: str, args: dict) -> str:
@@ -223,6 +340,7 @@ class ToolBox:
             "write_file": self.write_file,
             "edit_file": self.edit_file,
             "run_shell": self.run_shell,
+            "open_url": self.open_url,
         }
         fn = funcs.get(name)
         if fn is None:
